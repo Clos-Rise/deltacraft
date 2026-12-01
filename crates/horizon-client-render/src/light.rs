@@ -12,6 +12,8 @@
 //! The final values of vanilla's queue-based engine are the maximum over all
 //! paths, so a flood fill to the fixed point reproduces them. Light travels at
 //! most 15 blocks, so the 48-wide region determines the centre exactly.
+//! `HORIZON_GPU_LIGHT` moves the flood to a compute pipeline
+//! (`light_gpu.rs`): the same maximum over paths, in 15 relaxation passes.
 //! `relight_block` applies vanilla's incremental decrease/increase passes
 //! directly to resident chunks after a block change.
 use crate::fast_hash::FxHashMap;
@@ -511,6 +513,14 @@ fn states_of(
     }
 }
 
+/// Where a prepared region is flooded: the CPU's queue walk, or the GPU's
+/// relaxation passes (`light_gpu.rs`).
+#[derive(Clone, Copy)]
+enum Flood {
+    Cpu,
+    Gpu,
+}
+
 /// `region[dz][dx]` holds the chunks around the centre (index 1,1).
 /// `sky` is false in dimensions without skylight (the Nether).
 pub fn light_chunk(
@@ -519,7 +529,12 @@ pub fn light_chunk(
     sky_light: bool,
 ) -> Vec<Light> {
     let mut scratch = take_scratch();
-    let lit = light_chunk_with_scratch(region, tables, sky_light, &mut scratch);
+    let flood = if crate::light_gpu::enabled() && crate::light_gpu::available() {
+        Flood::Gpu
+    } else {
+        Flood::Cpu
+    };
+    let lit = light_chunk_with_scratch(region, tables, sky_light, flood, &mut scratch);
     give_scratch(scratch);
     lit
 }
@@ -528,6 +543,7 @@ fn light_chunk_with_scratch(
     region: &[[Option<&Chunk>; 3]; 3],
     tables: &LightTables,
     sky_light: bool,
+    flood: Flood,
     scratch: &mut LightScratch,
 ) -> Vec<Light> {
     let sections = region[1][1].expect("centre chunk").sections.len();
@@ -708,8 +724,12 @@ fn light_chunk_with_scratch(
             }
         }
     };
-    spread(sky, sky_queue);
-    spread(block, queue);
+    let flooded = matches!(flood, Flood::Gpu)
+        && crate::light_gpu::flood(states, present, block_masks, types, h, sky, block);
+    if !flooded {
+        spread(sky, sky_queue);
+        spread(block, queue);
+    }
     let result = pack_lighting(sections, h, sky, block, sky_light);
     scratch.clear_queues();
     result
@@ -2685,6 +2705,99 @@ pub(crate) mod tests {
                         (i >> 4) & 15,
                         new[si].get(i),
                         old[si].get(i)
+                    );
+                }
+            }
+        }
+    }
+
+    /// The GPU flood must give the CPU's light cell for cell on the fixtures
+    /// the other tests use: torch light, a slab roof, no sky, a missing
+    /// neighbour.
+    #[test]
+    #[ignore = "requires a Vulkan/Metal/DX12 adapter"]
+    fn gpu_flood_matches_the_cpu_flood() {
+        let instance = crate::gfx::test_gpu::instance();
+        let Ok(adapter) =
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+        else {
+            eprintln!("no adapter to flood on");
+            return;
+        };
+        let (device, queue) =
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).unwrap();
+        crate::light_gpu::install(&device, &queue);
+        assert!(
+            crate::light_gpu::available(),
+            "the flood pipeline must rest on the device"
+        );
+        let tables = tables();
+        let torch = || {
+            world(|c| {
+                c.set(8, 0, 8, TORCH);
+            })
+        };
+        let fixtures: Vec<(&str, HashMap<(i32, i32), Arc<Chunk>>, Option<(i32, i32)>, bool)> = vec![
+            ("plain ground", world(|_| {}), None, true),
+            ("torch", torch(), None, true),
+            (
+                "slab roof",
+                world(|c| {
+                    for x in 4..13 {
+                        for z in 4..13 {
+                            c.set(x, 3, z, SLAB);
+                            for y in 0..3 {
+                                let wall = x == 4 || x == 12 || z == 4 || z == 12;
+                                c.set(x, y, z, if wall { STONE } else { AIR });
+                            }
+                        }
+                    }
+                }),
+                None,
+                true,
+            ),
+            ("no sky", torch(), None, false),
+            ("missing neighbour", torch(), Some((0, 1)), true),
+        ];
+        for (name, w, missing, sky_light) in fixtures {
+            let region: [[Option<&Chunk>; 3]; 3] = std::array::from_fn(|dz| {
+                std::array::from_fn(|dx| {
+                    let key = (dx as i32 - 1, dz as i32 - 1);
+                    if Some(key) == missing {
+                        None
+                    } else {
+                        w.get(&key).map(|c| &**c)
+                    }
+                })
+            });
+            let mut cpu_scratch = take_scratch();
+            let cpu = light_chunk_with_scratch(
+                &region,
+                &tables,
+                sky_light,
+                Flood::Cpu,
+                &mut cpu_scratch,
+            );
+            give_scratch(cpu_scratch);
+            let mut gpu_scratch = take_scratch();
+            let gpu = light_chunk_with_scratch(
+                &region,
+                &tables,
+                sky_light,
+                Flood::Gpu,
+                &mut gpu_scratch,
+            );
+            give_scratch(gpu_scratch);
+            assert_eq!(cpu.len(), gpu.len(), "{name}: section count");
+            for (si, (cpu, gpu)) in cpu.iter().zip(&gpu).enumerate() {
+                for i in 0..4096 {
+                    assert_eq!(
+                        cpu.get(i),
+                        gpu.get(i),
+                        "{name}: section {si}, index {i} (lx={}, ly={}, lz={})",
+                        i & 15,
+                        i >> 8,
+                        (i >> 4) & 15
                     );
                 }
             }

@@ -72,6 +72,7 @@ pub use horizon_polytone::creative_tabs as polytone_creative_tabs;
 pub use horizon_world::json_folder;
 pub mod level_loading;
 pub mod light;
+pub(crate) mod light_gpu;
 pub mod lod;
 pub mod logging;
 pub mod mark_sprite;

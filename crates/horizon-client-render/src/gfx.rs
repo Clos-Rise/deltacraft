@@ -2587,6 +2587,8 @@ impl Renderer {
                 open_device(&window, offscreen, api, layers).await?
             }
         };
+        // The chunk light's flood can move here (`HORIZON_GPU_LIGHT`).
+        crate::light_gpu::install(&device, &queue);
         // Computed once: the sprite arrays, the shaders' constants and the
         // shader pack atlas all cut the sprites by it.
         let split = check_layers(&adapter, layers)?;
